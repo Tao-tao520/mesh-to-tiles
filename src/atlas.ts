@@ -113,15 +113,14 @@ export async function repackIslands(
       islands.push({ image, tris: box.tris, left, top, w: right - left, h: bottom - top });
     }
   }
-  const maxDim = islands.reduce((m, island) => Math.max(m, island.w, island.h), 1);
-  let scale = Math.min(1, (size - 2) / maxDim);
-  let placed: Island[] | null = null;
-  for (let attempt = 0; attempt < 32; attempt += 1) {
-    placed = packRects(islands, size, scale);
-    if (placed) break;
-    scale *= 0.8;
+  let placed = packToFit(islands, size);
+  if (!placed) {
+    const merged = mergeByImage(islands);
+    placed = packToFit(merged, size);
+    if (!placed) {
+      throw new Error(`Could not pack UV islands (${islands.length} charts, ${merged.length} textures, atlas ${size}).`);
+    }
   }
-  if (!placed) throw new Error('Could not pack UV islands.');
   const pixels = new Uint8Array(size * size * 3);
   const positions: number[] = [];
   const uvs: number[] = [];
@@ -142,6 +141,36 @@ export async function repackIslands(
   }
   const jpeg = await sharp(pixels, { raw: { width: size, height: size, channels: 3 } }).jpeg({ quality: 82 }).toBuffer();
   return { positions: new Float32Array(positions), uvs: new Float32Array(uvs), indices: new Uint32Array(indices), jpeg };
+}
+
+function packToFit(islands: Omit<Island, 'dx' | 'dy' | 'dw' | 'dh'>[], size: number): Island[] | null {
+  const maxDim = islands.reduce((m, island) => Math.max(m, island.w, island.h), 1);
+  let scale = Math.min(1, (size - 2) / maxDim);
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const placed = packRects(islands, size, scale);
+    if (placed) return placed;
+    scale *= 0.8;
+  }
+  return null;
+}
+
+function mergeByImage(islands: Omit<Island, 'dx' | 'dy' | 'dw' | 'dh'>[]): Omit<Island, 'dx' | 'dy' | 'dw' | 'dh'>[] {
+  const grouped = new Map<RawImage, Omit<Island, 'dx' | 'dy' | 'dw' | 'dh'>>();
+  for (const island of islands) {
+    const acc = grouped.get(island.image);
+    if (!acc) {
+      grouped.set(island.image, { ...island, tris: island.tris });
+      continue;
+    }
+    const right = Math.max(acc.left + acc.w, island.left + island.w);
+    const bottom = Math.max(acc.top + acc.h, island.top + island.h);
+    acc.left = Math.min(acc.left, island.left);
+    acc.top = Math.min(acc.top, island.top);
+    acc.w = right - acc.left;
+    acc.h = bottom - acc.top;
+    acc.tris = acc.tris.concat(island.tris);
+  }
+  return [...grouped.values()];
 }
 
 function packRects(islands: Omit<Island, 'dx' | 'dy' | 'dw' | 'dh'>[], size: number, scale: number): Island[] | null {
