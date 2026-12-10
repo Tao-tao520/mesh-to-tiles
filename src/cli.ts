@@ -38,6 +38,8 @@ OSGB reads the origin from metadata.xml. --up applies to every output. The other
 
 Options:
   --up y|z            Output glTF up axis (default y, the Cesium orientation)
+  --input-up auto|y|z Input mesh up axis for OBJ/glTF (default auto: glTF=y, OBJ=z)
+  --simplify          Enable watertight coarser-level LOD mesh simplification
   --leaf-size <m>     Target finest cell size (default 40)
   --leaf-error <m>    geometricError of the finest level (default 1)
   --max-levels <n>    Level cap (default 6)
@@ -66,6 +68,11 @@ if (args.help || !args.input || !args.output) {
 const up = args.up === undefined ? 'y' : String(args.up);
 if (up !== 'z' && up !== 'y') {
   console.error('--up must be y or z');
+  process.exit(1);
+}
+const inputUp = args['input-up'] === undefined ? 'auto' : String(args['input-up']);
+if (inputUp !== 'auto' && inputUp !== 'z' && inputUp !== 'y') {
+  console.error('--input-up must be auto, y, or z');
   process.exit(1);
 }
 
@@ -136,6 +143,8 @@ if (fs.existsSync(String(args.input)) && fs.statSync(String(args.input)).isDirec
   input: String(args.input),
   output: String(args.output),
   up: up as 'y' | 'z',
+  inputUp: inputUp as 'auto' | 'y' | 'z',
+  simplify: args.simplify === true,
   leafSize: numberArg(args['leaf-size'], 40),
   leafError: numberArg(args['leaf-error'], 1),
   maxLevels: numberArg(args['max-levels'], 6),

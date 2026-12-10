@@ -6,6 +6,8 @@ import type { TextureSettings } from './texture.js';
 
 interface BusyWorker extends Worker {
   busy: boolean;
+  activeId: number | null;
+  dead: boolean;
 }
 
 export interface KtxPool {
@@ -15,37 +17,59 @@ export interface KtxPool {
 }
 
 export function createKtxPool(size: number, settings: TextureSettings): KtxPool {
-  const workers: BusyWorker[] = Array.from({ length: size }, () => {
-    const worker = new Worker(new URL('./ktx2-worker.js', import.meta.url)) as BusyWorker;
-    worker.busy = false;
-    return worker;
-  });
   let nextId = 0;
+  let closed = false;
   const pending = new Map<number, { resolve: (buf: Buffer) => void; reject: (err: Error) => void }>();
-  const queue: { message: object; transfer: ArrayBuffer[] }[] = [];
+  const queue: { id: number; message: object; transfer: ArrayBuffer[] }[] = [];
+  const workers: BusyWorker[] = [];
+
   const dispatch = (worker: BusyWorker) => {
-    if (worker.busy) return;
+    if (closed || worker.dead || worker.busy) return;
     const job = queue.shift();
     if (!job) return;
     worker.busy = true;
+    worker.activeId = job.id;
     worker.postMessage(job.message, job.transfer);
   };
-  for (const worker of workers) {
+
+  const spawnWorker = (): BusyWorker => {
+    const worker = new Worker(new URL('./ktx2-worker.js', import.meta.url)) as BusyWorker;
+    worker.busy = false;
+    worker.activeId = null;
+    worker.dead = false;
     worker.on('message', (msg: { id: number; error?: string; data?: Uint8Array }) => {
       const waiter = pending.get(msg.id);
       pending.delete(msg.id);
       worker.busy = false;
-      if (!waiter) return;
-      if (msg.error) waiter.reject(new Error(msg.error));
-      else waiter.resolve(Buffer.from(msg.data as Uint8Array));
+      worker.activeId = null;
+      if (waiter) {
+        if (msg.error) waiter.reject(new Error(msg.error));
+        else waiter.resolve(Buffer.from(msg.data as Uint8Array));
+      }
       dispatch(worker);
     });
     worker.on('error', (err) => {
+      worker.dead = true;
       worker.busy = false;
-      for (const waiter of pending.values()) waiter.reject(err);
-      pending.clear();
+      const failedId = worker.activeId;
+      worker.activeId = null;
+      if (failedId !== null) {
+        const waiter = pending.get(failedId);
+        pending.delete(failedId);
+        waiter?.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+      const idx = workers.indexOf(worker);
+      if (idx !== -1 && !closed) {
+        const replacement = spawnWorker();
+        workers[idx] = replacement;
+        dispatch(replacement);
+      }
     });
-  }
+    return worker;
+  };
+
+  for (let i = 0; i < size; i += 1) workers.push(spawnWorker());
+
   return {
     encode(rgba, width, height) {
       const id = nextId;
@@ -55,6 +79,7 @@ export function createKtxPool(size: number, settings: TextureSettings): KtxPool 
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
         queue.push({
+          id,
           message: {
             id,
             rgba: copy.buffer,
@@ -78,6 +103,7 @@ export function createKtxPool(size: number, settings: TextureSettings): KtxPool 
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
         queue.push({
+          id,
           message: {
             id,
             image: copy.buffer,
@@ -93,6 +119,7 @@ export function createKtxPool(size: number, settings: TextureSettings): KtxPool 
       });
     },
     close() {
+      closed = true;
       return Promise.all(workers.map((worker) => worker.terminate()));
     },
   };

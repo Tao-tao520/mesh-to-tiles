@@ -26,6 +26,14 @@ interface BasisModule {
 }
 
 let basisPromise: Promise<BasisModule> | null = null;
+let scratchOutput: Uint8Array = new Uint8Array(0);
+
+function getScratchOutput(minBytes: number): Uint8Array {
+  if (scratchOutput.byteLength < minBytes) {
+    scratchOutput = new Uint8Array(minBytes);
+  }
+  return scratchOutput;
+}
 
 function loadBasis(): Promise<BasisModule> {
   if (basisPromise) return basisPromise;
@@ -35,11 +43,12 @@ function loadBasis(): Promise<BasisModule> {
     const libDir = path.join(path.dirname(entry), 'libs');
     const jsCode = fs.readFileSync(path.join(libDir, 'basis_encoder.js'), 'utf8');
     const wasm = fs.readFileSync(path.join(libDir, 'basis_encoder.wasm'));
+    const wasmBinary = wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength);
     const sandbox: { exports: unknown } = { exports: {} };
     const wrapper = new Function('module', 'exports', 'require', '__filename', '__dirname', jsCode);
     wrapper(sandbox, sandbox.exports, nodeRequire, path.join(libDir, 'basis_encoder.js'), libDir);
     const createModule = sandbox.exports as (opts: { wasmBinary: ArrayBuffer }) => Promise<BasisModule>;
-    const basis = await createModule({ wasmBinary: wasm.buffer });
+    const basis = await createModule({ wasmBinary });
     basis.initializeBasis();
     sharp.concurrency(1);
     return basis;
@@ -71,7 +80,7 @@ function encodePixels(
     encoder.setKTX2UASTCSupercompression(zstd);
     encoder.setMipGen(false);
     encoder.setSliceSourceImage(0, rgba, width, height, false);
-    const output = new Uint8Array(Math.max(width * height * 4, 4096));
+    const output = getScratchOutput(Math.max(width * height * 4, 4096));
     const bytes = encoder.encode(output);
     if (!bytes) throw new Error('BasisEncoder returned 0 bytes');
     return output.slice(0, bytes);
@@ -89,6 +98,26 @@ export async function encodeRgbaToKtx2(
   uastc = false,
   zstd = false,
 ): Promise<Uint8Array> {
+  return encodePixels(await loadBasis(), rgba, width, height, quality, compressionLevel, uastc, zstd);
+}
+
+export async function encodeRgbToKtx2(
+  rgb: Uint8Array,
+  width: number,
+  height: number,
+  quality = 128,
+  compressionLevel = 2,
+  uastc = false,
+  zstd = false,
+): Promise<Uint8Array> {
+  const pixelCount = width * height;
+  const rgba = new Uint8Array(pixelCount * 4);
+  for (let i = 0, s = 0, d = 0; i < pixelCount; i += 1, s += 3, d += 4) {
+    rgba[d] = rgb[s];
+    rgba[d + 1] = rgb[s + 1];
+    rgba[d + 2] = rgb[s + 2];
+    rgba[d + 3] = 255;
+  }
   return encodePixels(await loadBasis(), rgba, width, height, quality, compressionLevel, uastc, zstd);
 }
 

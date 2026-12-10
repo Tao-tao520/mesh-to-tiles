@@ -64,6 +64,8 @@ function installPacked(name, version) {
 
 bundle(path.join(root, 'src', 'cli.ts'), path.join(outDir, 'mesh-to-tiles.js'));
 bundle(path.join(root, 'src', 'ktx2-worker.ts'), path.join(outDir, 'ktx2-worker.js'));
+bundle(path.join(root, 'src', 'tile-worker.ts'), path.join(outDir, 'tile-worker.js'));
+bundle(path.join(root, 'src', 'osgb-worker.ts'), path.join(outDir, 'osgb-worker.js'));
 
 const runtimePackage = {
   name: 'mesh-to-tiles-runtime',

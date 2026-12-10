@@ -28,3 +28,20 @@ export async function encodeRaster(image: Buffer, format: 'jpeg' | 'webp', quali
   if (format === 'webp') return pipeline.webp({ quality }).toBuffer();
   return pipeline.jpeg({ quality }).toBuffer();
 }
+
+export async function encodeRawRaster(
+  pixels: Uint8Array,
+  width: number,
+  height: number,
+  channels: 3 | 4,
+  format: 'jpeg' | 'webp',
+  quality: number,
+  maxSize = 0,
+): Promise<Buffer> {
+  let pipeline = sharp(pixels, { raw: { width, height, channels } });
+  if (maxSize > 0 && (width > maxSize || height > maxSize)) {
+    pipeline = pipeline.resize(maxSize, maxSize, { fit: 'inside', withoutEnlargement: true });
+  }
+  if (format === 'webp') return pipeline.webp({ quality }).toBuffer();
+  return pipeline.jpeg({ quality }).toBuffer();
+}

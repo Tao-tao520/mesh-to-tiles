@@ -1,12 +1,11 @@
 import { Document, NodeIO } from '@gltf-transform/core';
-import { KHRMaterialsUnlit } from '@gltf-transform/extensions';
+import { KHRMaterialsUnlit, KHRTextureBasisu } from '@gltf-transform/extensions';
 import { draco } from '@gltf-transform/functions';
 import type { BakedMesh, MeshData, TileGroups } from './types.js';
-import { repackIslands } from './atlas.js';
+import { repackIslands, type RawImageCache } from './atlas.js';
 import type { KtxPool } from './ktx2.js';
-import { encodeKtx2 } from './ktx2.js';
 import { gltfPosition } from './enu.js';
-import { encodeRaster, type TextureSettings } from './texture.js';
+import { encodeRawRaster, rasterQuality, type TextureSettings } from './texture.js';
 
 export async function buildTile(
   nodeIo: NodeIO,
@@ -14,7 +13,7 @@ export async function buildTile(
   groups: TileGroups,
   texLimit: number,
   ktxPool: KtxPool | null,
-  imageCache: Map<string, { data: Uint8Array; width: number; height: number }>,
+  imageCache: RawImageCache,
   vZero: 'top' | 'bottom',
   outputUp: 'y' | 'z' = 'y',
   texture?: TextureSettings,
@@ -29,13 +28,29 @@ export async function buildTile(
   const outMesh = doc.createMesh();
   scene.addChild(node);
   node.setMesh(outMesh);
+
   const baked = await repackIslands(mesh, groups, texLimit, imageCache, texLimit >= 4096, vZero);
-  if (texture && texture.format !== 'ktx2') {
-    const quality = level === maxLevel && texture.fineQuality > 0 ? texture.fineQuality : texture.quality;
-    baked.jpeg = await encodeRaster(Buffer.from(baked.jpeg), texture.format, quality, texture.maxSize);
+  let imageData: Uint8Array;
+  let mimeType: string;
+  if (ktxPool && texture?.format === 'ktx2') {
+    doc.createExtension(KHRTextureBasisu).setRequired(true);
+    const rgba = new Uint8Array(baked.width * baked.height * 4);
+    for (let i = 0, s = 0, d = 0; i < baked.width * baked.height; i += 1, s += 3, d += 4) {
+      rgba[d] = baked.pixels[s];
+      rgba[d + 1] = baked.pixels[s + 1];
+      rgba[d + 2] = baked.pixels[s + 2];
+      rgba[d + 3] = 255;
+    }
+    imageData = await ktxPool.encode(rgba, baked.width, baked.height);
+    mimeType = 'image/ktx2';
+  } else {
+    const format = texture?.format === 'webp' ? 'webp' : 'jpeg';
+    const quality = texture ? rasterQuality(texture, level, maxLevel) : 75;
+    imageData = await encodeRawRaster(baked.pixels, baked.width, baked.height, 3, format, quality, texture?.maxSize ?? 0);
+    mimeType = format === 'webp' ? 'image/webp' : 'image/jpeg';
   }
-  addBakedPrimitive(doc, buffer, outMesh, unlit, baked, outputUp, texture?.format === 'webp' ? 'image/webp' : 'image/jpeg');
-  if (ktxPool) await encodeKtx2(doc, ktxPool);
+
+  addBakedPrimitive(doc, buffer, outMesh, unlit, baked, outputUp, imageData, mimeType);
   await doc.transform(draco({ method: 'edgebreaker', quantizePosition: 16, quantizeTexcoord: 12 }));
   return Buffer.from(await nodeIo.writeBinary(doc));
 }
@@ -47,6 +62,7 @@ function addBakedPrimitive(
   unlit: ReturnType<KHRMaterialsUnlit['createUnlit']>,
   baked: BakedMesh,
   outputUp: 'y' | 'z',
+  imageData: Uint8Array,
   mimeType: string,
 ): void {
   const glPositions = new Float32Array(baked.positions.length);
@@ -63,7 +79,7 @@ function addBakedPrimitive(
   const material = doc.createMaterial().setDoubleSided(true).setMetallicFactor(0).setRoughnessFactor(1);
   material.setExtension('KHR_materials_unlit', unlit);
   const texture = doc.createTexture('baseColor');
-  texture.setImage(baked.jpeg);
+  texture.setImage(imageData);
   texture.setMimeType(mimeType);
   material.setBaseColorTexture(texture);
   const textureInfo = material.getBaseColorTextureInfo();

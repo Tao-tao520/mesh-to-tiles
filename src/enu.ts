@@ -3,7 +3,7 @@ export function gltfPosition(up: 'y' | 'z', x: number, y: number, z: number): [n
   return [x, z, -y];
 }
 
-export function enuTransform(longitudeDeg: number, latitudeDeg: number, height: number): number[] {
+export function lonLatHeightToEcef(longitudeDeg: number, latitudeDeg: number, height: number): [number, number, number] {
   const lon = (longitudeDeg * Math.PI) / 180;
   const lat = (latitudeDeg * Math.PI) / 180;
   const a = 6378137;
@@ -15,6 +15,15 @@ export function enuTransform(longitudeDeg: number, latitudeDeg: number, height: 
   const x = (n + height) * cosLat * Math.cos(lon);
   const y = (n + height) * cosLat * Math.sin(lon);
   const z = (n * (1 - e2) + height) * sinLat;
+  return [x, y, z];
+}
+
+export function enuTransform(longitudeDeg: number, latitudeDeg: number, height: number): number[] {
+  const lon = (longitudeDeg * Math.PI) / 180;
+  const lat = (latitudeDeg * Math.PI) / 180;
+  const sinLat = Math.sin(lat);
+  const cosLat = Math.cos(lat);
+  const [x, y, z] = lonLatHeightToEcef(longitudeDeg, latitudeDeg, height);
   const east = [-Math.sin(lon), Math.cos(lon), 0];
   const north = [-sinLat * Math.cos(lon), -sinLat * Math.sin(lon), cosLat];
   const up = [cosLat * Math.cos(lon), cosLat * Math.sin(lon), sinLat];
