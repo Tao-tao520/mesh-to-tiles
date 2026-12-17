@@ -1,32 +1,30 @@
 # mesh-to-tiles
 
-支持 OBJ、glTF、 OSGB 倾斜摄影，转成 [3D Tiles 1.1](https://github.com/CesiumGS/3d-tiles)。
+支持 OBJ、glTF / GLB、OSGB 倾斜摄影，高速转成 [3D Tiles 1.1](https://github.com/CesiumGS/3d-tiles)。
 
-入口是同一个命令。`--input` 是文件时走 OBJ / glTF，输出隐式八叉树；是目录时走 OSGB，输出隐式四叉树。两种都默认输出 Draco 网格和 KTX2 ETC1S。
+入口是同一个命令。`--input` 是文件时走 OBJ / glTF，输出隐式八叉树；是目录时走 OSGB，输出隐式四叉树。支持 **Meshopt / Draco** 几何压缩与 **JPEG / WebP / 原生 KTX2** 纹理压缩。
 
 ## 核心特性
 
 | 特性 | 说明 |
 | --- | --- |
-| OBJ / glTF / GLB → 3D Tiles | 隐式八叉树，按模型包围盒自动生成 LOD，`refine` 为 `REPLACE`。GLB 可含 Draco |
-| OSGB → 3D Tiles | 读取目录里的 `metadata.xml` 和 `.osgb`，沿 PagedLOD 生成隐式四叉树。只支持 WGS84 UTM（EPSG:326xx / 327xx） |
-| 单张图集 | OBJ / glTF 每个瓦片重烘焙一张图集，UV 岛按原贴图重排；最细 4096，向上逐级减半，最低 128 |
-| Draco 几何压缩 | 使用 `draco3dgltf` 编码，输出符合 `KHR_draco_mesh_compression`，材质 unlit、双面 |
-| KTX2 纹理压缩 | 默认关闭，贴图是 JPEG，质量 75。`--texture-format ktx2` 后使用 ETC1S，质量 128，压缩力度 2，关闭 RDO。`--ktx2-uastc` 改用 UASTC。`--ktx2-zstd-level` 大于 0 时为 UASTC 打开 Zstandard。最多 16 个纹理同时编码 |
-| 输出方向 | `--up` 是输出 glTF 的向上轴。不传时 OBJ、glTF、OSGB 都是 `y`，这是 Cesium 的正确方向 |
-| 地理定位 | OBJ / glTF 用经度、纬度和椭球高定位局部原点 `(0,0,0)`。OSGB 用 `metadata.xml` 的 `SRSOrigin` 反算经纬度 |
+| OBJ / glTF / GLB → 3D Tiles | 隐式八叉树，按模型包围盒自动生成 LOD（粗层级默认开启保边界网格简化），`refine` 为 `REPLACE`。支持读取含 Draco / Meshopt 的 GLB |
+| OSGB → 3D Tiles | 轻量并发扫描 `metadata.xml` 与 `.osgb`，沿 PagedLOD 生成隐式四叉树，带跨瓦片纹理去重缓存。支持 WGS84 UTM（EPSG:326xx / 327xx） |
+| 并行单张图集 | 源贴图解码到 `SharedArrayBuffer` 后由全部 Worker 并行重排 UV 岛与烘焙；稀疏瓦片按 1:1 原精度自动收缩为最小 2 的幂次尺寸，默认最细 `2048`（可调至 `4096`），向上逐级减半，最低 `128` |
+| Meshopt / Draco 几何压缩 | 默认使用 `EXT_meshopt_compression` + `KHR_mesh_quantization`（编码与 Cesium 解码均极快，CesiumJS 1.97+ 原生支持）；也支持 `--compression draco`（`KHR_draco_mesh_compression`）或 `none`。材质 unlit、双面 |
+| 原生高速 KTX2 纹理压缩 | 默认输出 JPEG（质量 75）。开启 `--texture-format ktx2` 时优先调用内置/本机原生 Khronos `ktx` CLI（多线程 SIMD 管道直编，无临时文件），缺失时自动回退 WASM。支持 ETC1S（默认 `--ktx-level 0`、`--ktx2-quality 128`）与 UASTC + Zstandard |
+| 自动识别输入朝向 | 自动识别 OBJ / GLB 原始向上轴（含 `CESIUM_RTC` 扩展与地形包围盒特征检测），使用者只需关心输出方向 `--up`：不传时统一按 `y`（Cesium 标准）输出，传入 `z` 则所有输入模型切完统一 Z 轴向上 |
+| 地理定位 | OBJ / glTF 用 `--longitude`、`--latitude`、`--height` 定位局部原点 `(0,0,0)`；OSGB 自动读取 `metadata.xml` 的 `SRSOrigin` 并补偿 UTM 子午线收敛角 |
 
 ## 技术栈
 
 | 部分 | 使用 |
 | --- | --- |
-| 语言与运行时 | TypeScript，Node.js 18+ |
-| glTF 读写与 Draco | `@gltf-transform/core`、`extensions`、`functions`，`draco3dgltf` |
-| 贴图缩放与采样 | `sharp` |
-| KTX2 | `@loaders.gl/textures` 中的 Basis Universal WASM，`worker_threads` 并行 |
-| 瓦片格式 | 3D Tiles 1.1 implicit tiling，`KHR_draco_mesh_compression`，`KHR_materials_unlit`，可选 `KHR_texture_basisu` |
-
-KTX2 编码在 CPU 上完成。Cesium 加载时再把 ETC1S 转成当前显卡的块压缩格式。
+| 语言与运行时 | TypeScript，Node.js 18+，`worker_threads` + `SharedArrayBuffer` 满核并行 |
+| glTF 读写与几何压缩 | `@gltf-transform/core`、`extensions`、`functions`，`meshoptimizer`，`draco3dgltf` |
+| 贴图解码与缩放 | `sharp`（libvips 原生库） |
+| KTX2 编码 | 优先原生 Khronos `KTX-Software`（`ktx` CLI，`stdin/stdout` 原始像素直编），自动回退 `@loaders.gl/textures` Basis Universal WASM |
+| 瓦片格式 | 3D Tiles 1.1 implicit tiling，`EXT_meshopt_compression` / `KHR_draco_mesh_compression`，`KHR_mesh_quantization`，`KHR_materials_unlit`，可选 `KHR_texture_basisu` |
 
 ## 环境
 
@@ -45,19 +43,20 @@ npm run build
 
 ```bash
 node dist/cli.js --input model.obj --output ./tiles
-node dist/cli.js --input D:\terra_osgbs\terra_osgbs --output D:\terra_osgbs\tiles-quad
+node dist/cli.js --input model.glb --output ./tiles --texture-format ktx2
+node dist/cli.js --input D:\terra_osgbs\terra_osgbs --output D:\terra_osgbs\tiles-quad --texture-format ktx2
 ```
 
 ## 发布包
 
-其他项目不需要安装 Node，也不需要再执行 `npm install`。按平台各打一份：
+其他机器不需要安装 Node，也不需要执行 `npm install`。按平台各打一份：
 
 ```bash
 npm run pack:win
 npm run pack:linux
 ```
 
-产物在 `release/mesh-to-tiles-win-x64` 和 `release/mesh-to-tiles-linux-x64`。目录里的 `node`、`sharp` 和 WASM 要一起拷贝。Linux 包在 glibc 系统上使用，例如 Ubuntu。
+产物在 `release/mesh-to-tiles-win-x64` 和 `release/mesh-to-tiles-linux-x64`（若 `bin/<os>-<cpu>/` 下存在原生 `ktx` 二进制会自动一并打包）。
 
 Windows：
 
@@ -82,15 +81,26 @@ mesh-to-tiles --input model.obj --output ./tiles
 ## 用法
 
 ```bash
+# OBJ / GLB 切片（默认 JPEG + Meshopt）
 mesh-to-tiles --input model.glb --output ./tiles --longitude 109.40388330 --latitude 34.03154500 --height 0
-mesh-to-tiles --input D:\terra_osgbs\terra_osgbs --output D:\terra_osgbs\tiles-quad
+
+# OBJ / GLB 输出 KTX2（ETC1S，体积小、显存省）
+mesh-to-tiles --input model.obj --output ./tiles --texture-format ktx2
+
+# 极速 KTX2（UASTC 档位 0 + Zstd）
+mesh-to-tiles --input model.obj --output ./tiles --texture-format ktx2 --ktx2-uastc --ktx2-quality 0 --ktx2-zstd-level 3
+
+# OSGB 倾斜摄影转 3D Tiles 1.1（KTX2）
+mesh-to-tiles --input D:\terra_osgbs\terra_osgbs --output D:\terra_osgbs\tiles-quad --texture-format ktx2
 ```
 
-`--input` 指向文件时转换 OBJ / glTF，指向目录时转换 OSGB。共用 `--output`、`--up` 和 `--no-ktx2`。`--leaf-size`、`--leaf-error`、`--max-levels`、`--longitude`、`--latitude`、`--height` 只用于 OBJ / glTF，OSGB 会忽略它们。
+### 方向说明（`--up`）
 
-不传 `--up` 时，OBJ、glTF 和 OSGB 都输出为 Y 轴向上。传了 `--up y` 或 `--up z` 就按传入的方向写，不区分输入格式。`y` 是 Cesium 的正确方向：Cesium 把 glTF 当作 Y 轴向上，再绕 X 轴转成东北天的 Z 轴向上。`--up z` 会把 Z 轴向上的坐标直接写入 glTF，Cesium 加载后模型会倒向一边。
-
-瓦片包围盒和东北天变换始终是 Z 轴向上、单位米，不随 `--up` 改变。`--longitude`、`--latitude`、`--height` 是局部原点 `(0,0,0)` 的大地坐标，不会从网格里读取。`--height` 是该原点的 WGS84 椭球高，不是离地高度。经度和纬度要么一起传，要么都不传。
+- 程序会**自动判断输入模型的原始向上轴**（包括常见的 Y-up 标准 glTF、以及 ODM / 实景三维导出的 Z-up GLB 与 OBJ），一般无需手动指定输入朝向。
+- 你只需要关心输出方向 `--up`：
+  - **`--up y`（默认）**：符合 3D Tiles 1.1 / glTF 2.0 规范，CesiumJS 加载时会自动旋转到东北天 Z-up，模型水平正放。
+  - **`--up z`**：所有输入模型（OBJ / GLB / OSGB）切完后的瓦片 `.glb` 顶点均统一保持 Z 轴向上。
+- `tileset.json` 的包围盒与东北天 `transform` 始终保持 Z 轴向上、单位米。
 
 ### 参数
 
@@ -98,37 +108,37 @@ mesh-to-tiles --input D:\terra_osgbs\terra_osgbs --output D:\terra_osgbs\tiles-q
 | --- | --- | --- |
 | `--input` | `.obj`、`.glb`、`.gltf`，或含 `metadata.xml` 的 OSGB 目录 | 必填 |
 | `--output` | 输出目录，每次运行会先清空 | 必填 |
-| `--up y\|z` | 输出 glTF 的向上轴。OBJ、glTF、OSGB 相同 | `y` |
+| `--up y\|z` | 输出 glTF 瓦片的向上轴（OBJ、glTF、OSGB 行为完全一致） | `y` |
+| `--input-up auto\|y\|z` | 输入模型向上轴覆盖项（一般无需填写，默认自动识别） | `auto` |
+| `--compression` | 几何压缩方式：`meshopt`、`draco` 或 `none` | `meshopt` |
+| `--simplify` / `--no-simplify` | OBJ / glTF 粗层级保边界网格简化（默认开启） | 开启 |
 | `--leaf-size` | OBJ / glTF 最细格子边长，米 | `40` |
 | `--leaf-error` | OBJ / glTF 最细层级的 `geometricError`，米 | `1` |
 | `--max-levels` | OBJ / glTF 层级数上限 | `6` |
 | `--longitude` | OBJ / glTF 局部原点经度，度 | 不写 |
 | `--latitude` | OBJ / glTF 局部原点纬度，度 | 不写 |
-| `--height` | OBJ / glTF 局部原点椭球高，米 | `0` |
-| `--no-ktx2` | 强制 JPEG | 默认已是 JPEG |
-| `--texture-format` | `jpeg`、`webp` 或 `ktx2` | `jpeg` |
+| `--height` | OBJ / glTF 局部原点 WGS84 椭球高，米 | `0` |
+| `--texture-format` | 贴图格式：`jpeg`、`webp` 或 `ktx2` | `jpeg` |
+| `--no-ktx2` | 强制使用 JPEG | 默认已是 JPEG |
 | `--texture-quality` | JPEG / WebP 质量，1–100 | `75` |
 | `--fine-texture-quality` | 最细一层的 JPEG / WebP 质量，0 表示沿用 `--texture-quality` | `0` |
-| `--max-texture-size` | 贴图边长上限，0 表示不限制 | `4096` |
-| `--ktx2-quality` | ETC1S 为 1–255，UASTC 为 0–4 | `128` |
-| `--ktx2-uastc` | KTX2 使用 UASTC | 关闭 |
-| `--ktx2-threads` | 同时编码的纹理数，0 为自动，最多 16。每张纹理仍是单线程 | `0` |
-| `--ktx2-zstd-level` | UASTC 的 Zstandard，0 关闭，1–22 打开。此编码器不能指定具体等级 | `0` |
-| `--ktx-level` | ETC1S 压缩力度，0–6 | `2` |
+| `--max-texture-size` | 贴图边长上限，0 表示不限制 | `2048` |
+| `--ktx2-quality` | ETC1S 为 1–255，UASTC 为 0–4 | ETC1S `128` / UASTC `1` |
+| `--ktx2-uastc` | KTX2 使用 UASTC（画质更高、编码更快、体积较大） | 关闭 |
+| `--ktx2-zstd-level` | UASTC 的 Zstandard 压缩等级，0 关闭，1–22 打开 | `0` |
+| `--ktx-level` | ETC1S 压缩力度，0–6（0 最快） | `0` |
+| `--ktx-path` | 指定原生 `ktx` 可执行文件路径（不传时自动探测） | 自动 |
+| `--ktx2-threads` | 并发 Worker 数量，0 为自动使用全部 CPU 核心 | `0` |
 
 ## OSGB
 
-目录里需要 `metadata.xml`（`SRS` 或 `CoordSys`，以及 `SRSOrigin`）和至少一个 `.osgb`。`metadata.xml` 可以在传入目录、数据目录或上一级。坐标系只支持 WGS84 UTM，即 EPSG:326xx 或 EPSG:327xx。`SRSOrigin` 的东坐标、北坐标和高程会反算成经纬度和椭球高，写进根节点 `transform`。顶点已经是相对 `SRSOrigin` 的局部坐标。
+目录里需要 `metadata.xml`（`SRS` 或 `CoordSys`，以及 `SRSOrigin`）和至少一个 `.osgb`。`metadata.xml` 可以在传入目录、数据目录或上一级。坐标系支持 WGS84 UTM（EPSG:326xx / EPSG:327xx），`SRSOrigin` 自动反算为经纬度与局部雅可比 ECEF 变换矩阵。
 
-输入目录会自动定位数据。目录本身没有 `.osgb` 时，会进入唯一的子目录，或名为 `Data` 的子目录。根文件按 `Data.osgb`、`tileset.osgb`、`Block.osgb` 的顺序选取。都没有时，如果文件名全是数字，用最短的那个作为根；否则读取该目录下的每一个 `.osgb`。子文件仍按 OSGB 里的相对路径打开。
+输入目录会自动定位数据：目录本身没有 `.osgb` 时，会进入唯一子目录或名为 `Data` 的子目录。根文件按 `Data.osgb`、`tileset.osgb`、`Block.osgb` 顺序选取；都没有时，若全为数字文件名则选最短者，否则读取全部根 `.osgb`。
 
-OSGB 使用隐式四叉树，不使用八叉树。倾斜摄影的父子瓦片是在地面上分块的，八叉树还会把高度切成上下两半，替换时容易出现空块。子瓦片落在父格子的四个象限之一，用子网格中心相对父格子中心的平面位置决定。没有网格的根如果只有一个子节点，就折叠成第 0 层。根节点 `geometricError` 为 `2^最大层`。
+OSGB 使用隐式四叉树，贴图按离最细层距离限制边长：最细层 `2048`，上一层 `1024`，更粗层级 `512`（同样受 `--max-texture-size` 限制）。
 
-贴图按离最细层的距离限制边长：最细层 2048，上一层 1024，更粗的层级 512。几何使用 Draco sequential，位置量化 14，纹理坐标量化 12。
-
-压缩过的 OSGB，以及 UTM 以外的坐标系，目前不能转换。
-
-## 输出
+## 输出结构
 
 OBJ / glTF：
 
@@ -148,9 +158,7 @@ tiles/
   subtrees/0/0/0.subtree
 ```
 
-`tileset.json` 为 3D Tiles 1.1，`refine` 为 `REPLACE`。OBJ / glTF 的 `subdivisionScheme` 为 `OCTREE`，OSGB 为 `QUADTREE`。一个 subtree 覆盖全部层级。glTF 内容默认 Y 轴向上、unlit、Draco 压缩。底色贴图默认为 `image/ktx2`，并声明 `KHR_texture_basisu`。
-
-默认贴图是 JPEG，质量 75。`--texture-format webp` 或 `ktx2` 才切换格式。层级 `L` 的 OBJ / glTF 图集边长为 `min(最大边长, max(128, 4096 / 2^(maxLevel - L)))`。OSGB 最细层 2048，上一层 1024，更粗为 512，同样受 `--max-texture-size` 限制。
+`tileset.json` 为 3D Tiles 1.1，`refine` 为 `REPLACE`。OBJ / glTF 的 `subdivisionScheme` 为 `OCTREE`，OSGB 为 `QUADTREE`。单个 subtree 覆盖全部层级。
 
 ## 许可
 

@@ -221,7 +221,6 @@ export async function run(options: PipelineOptions): Promise<void> {
   const outputUp = options.up ?? 'y';
   if (outputUp !== 'z' && outputUp !== 'y') throw new Error('--up must be z or y');
   const inputUpMode = options.inputUp ?? 'auto';
-  const inputUp: 'z' | 'y' = inputUpMode === 'auto' ? (ext === '.obj' ? 'z' : 'y') : inputUpMode;
   const simplify = options.simplify !== false;
   const hasGeoref = options.longitude !== undefined || options.latitude !== undefined;
   if (hasGeoref && (options.longitude === undefined || options.latitude === undefined)) {
@@ -230,10 +229,10 @@ export async function run(options: PipelineOptions): Promise<void> {
 
   guardOutputDir(outputDir, inputPath);
 
-  console.log(`Reading ${inputPath} (input up=${inputUp}, output up=${outputUp})`);
+  console.log(`Reading ${inputPath} (input up=${inputUpMode}, output up=${outputUp})`);
   let mesh: MeshData;
   if (ext === '.obj') {
-    mesh = await readObj(inputPath, inputUp);
+    mesh = await readObj(inputPath, inputUpMode);
   } else {
     await MeshoptDecoder.ready;
     const io = new NodeIO()
@@ -242,7 +241,7 @@ export async function run(options: PipelineOptions): Promise<void> {
         'draco3d.decoder': await draco3d.createDecoderModule(),
         'meshopt.decoder': MeshoptDecoder,
       });
-    mesh = await readGlb(inputPath, io, inputUp);
+    mesh = await readGlb(inputPath, io, inputUpMode);
   }
   if (!mesh.groups.length) throw new Error('No textured triangles were read.');
   console.log(`Loaded mesh in ${formatElapsed(started)} (${mesh.groups.length} material groups)`);

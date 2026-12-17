@@ -1,6 +1,7 @@
+import fs from 'node:fs';
 import type { Node as GltfNode, NodeIO, Primitive, Texture } from '@gltf-transform/core';
 import type { ImageSource, MaterialGroup, MeshData } from '../types.js';
-import { toZUp } from './read-obj.js';
+import { inferUpAxisFromBounds, rotateYUpToZUpInPlace } from './read-obj.js';
 
 function primitiveTriangles(prim: Primitive, vertexCount: number): number[] {
   const idx = prim.getIndices();
@@ -27,12 +28,38 @@ function primitiveTriangles(prim: Primitive, vertexCount: number): number[] {
   return out;
 }
 
-export async function readGlb(glbPath: string, nodeIo: NodeIO, up: 'z' | 'y'): Promise<MeshData> {
+function detectCesiumRtc(glbPath: string): boolean {
+  try {
+    const fd = fs.openSync(glbPath, 'r');
+    try {
+      const header = Buffer.alloc(20);
+      if (fs.readSync(fd, header, 0, 20, 0) < 20) return false;
+      if (header.toString('ascii', 0, 4) === 'glTF') {
+        const jsonLen = Math.min(header.readUInt32LE(12), 1024 * 1024);
+        const jsonBuf = Buffer.alloc(jsonLen);
+        fs.readSync(fd, jsonBuf, 0, jsonLen, 20);
+        return jsonBuf.includes('CESIUM_RTC');
+      }
+      const head = Buffer.alloc(65536);
+      const n = fs.readSync(fd, head, 0, head.length, 0);
+      return head.subarray(0, n).includes('CESIUM_RTC');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+export async function readGlb(glbPath: string, nodeIo: NodeIO, up: 'auto' | 'z' | 'y' = 'auto'): Promise<MeshData> {
   const doc = await nodeIo.read(glbPath);
   const groups: MaterialGroup[] = [];
   const texSources = new Map<Texture, ImageSource>();
   let texSeq = 0;
   let groupIndex = 0;
+
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
 
   const getTextureSource = (texture: Texture): ImageSource | null => {
     const existing = texSources.get(texture);
@@ -75,17 +102,24 @@ export async function readGlb(glbPath: string, nodeIo: NodeIO, up: 'z' | 'y'): P
         const wx = m0 * vx + m4 * vy + m8 * vz + m12;
         const wy = m1 * vx + m5 * vy + m9 * vz + m13;
         const wz = m2 * vx + m6 * vy + m10 * vz + m14;
-        const [zx, zy, zz] = toZUp(up, wx, wy, wz);
-        positions[i] = zx;
-        positions[i + 1] = zy;
-        positions[i + 2] = zz;
+        positions[i] = wx;
+        positions[i + 1] = wy;
+        positions[i + 2] = wz;
+        if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
+        if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
+        if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
       }
     } else {
       for (let i = 0; i < src.length; i += 3) {
-        const [zx, zy, zz] = toZUp(up, src[i], src[i + 1], src[i + 2]);
-        positions[i] = zx;
-        positions[i + 1] = zy;
-        positions[i + 2] = zz;
+        const wx = src[i];
+        const wy = src[i + 1];
+        const wz = src[i + 2];
+        positions[i] = wx;
+        positions[i + 1] = wy;
+        positions[i + 2] = wz;
+        if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
+        if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
+        if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
       }
     }
 
@@ -124,6 +158,19 @@ export async function readGlb(glbPath: string, nodeIo: NodeIO, up: 'z' | 'y'): P
   if (!groups.length) {
     for (const mesh of doc.getRoot().listMeshes()) {
       for (const prim of mesh.listPrimitives()) addPrimitive(prim, null);
+    }
+  }
+
+  let resolvedUp: 'z' | 'y';
+  if (up === 'auto') {
+    const hasRtc = detectCesiumRtc(glbPath);
+    resolvedUp = inferUpAxisFromBounds(maxX - minX, maxY - minY, maxZ - minZ, 'y', hasRtc);
+  } else {
+    resolvedUp = up;
+  }
+  if (resolvedUp === 'y') {
+    for (const group of groups) {
+      if (group.positions) rotateYUpToZUpInPlace(group.positions);
     }
   }
 

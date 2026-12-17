@@ -2,9 +2,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ImageSource, MaterialGroup, MeshData } from '../types.js';
 
-export function toZUp(up: 'z' | 'y', x: number, y: number, z: number): [number, number, number] {
-  if (up === 'z') return [x, y, z];
-  return [x, -z, y];
+export function rotateYUpToZUpInPlace(positions: Float32Array): void {
+  for (let i = 0; i < positions.length; i += 3) {
+    const y = positions[i + 1];
+    const z = positions[i + 2];
+    positions[i + 1] = -z;
+    positions[i + 2] = y;
+  }
+}
+
+export function inferUpAxisFromBounds(
+  spanX: number,
+  spanY: number,
+  spanZ: number,
+  defaultUp: 'z' | 'y',
+  preferZUp = false,
+): 'z' | 'y' {
+  // Flat terrain / photogrammetry footprint: the thin axis is vertical.
+  if (spanZ > 0 && spanZ < Math.min(spanX, spanY) * 0.5 && spanY > spanZ * 2) return 'z';
+  if (spanY > 0 && spanY < Math.min(spanX, spanZ) * 0.5 && spanZ > spanY * 2) return 'y';
+  if (preferZUp) return 'z';
+  return defaultUp;
 }
 
 function parseMapKdPath(raw: string): string {
@@ -161,7 +179,7 @@ function parseIntFast(buf: Buffer, start: number, end: number): number {
 /**
  * High-speed Buffer-based OBJ parser: eliminates readline, regex splits, and per-line strings.
  */
-export async function readObj(objPath: string, up: 'z' | 'y'): Promise<MeshData> {
+export async function readObj(objPath: string, up: 'auto' | 'z' | 'y' = 'auto'): Promise<MeshData> {
   const dir = path.dirname(objPath);
   const posList = new GrowableFloat32(262144);
   const uvList = new GrowableFloat32(262144);
@@ -169,7 +187,6 @@ export async function readObj(objPath: string, up: 'z' | 'y'): Promise<MeshData>
   const mtl = new Map<string, string>();
   let current: { name: string; image: ImageSource; corners: GrowableUint32 } | null = null;
   let fallbackUvIndex = -1;
-  const isZUp = up === 'z';
 
   const ensureFallbackUv = (): number => {
     if (fallbackUvIndex < 0) {
@@ -218,8 +235,7 @@ export async function readObj(objPath: string, up: 'z' | 'y'): Promise<MeshData>
       while (i < lineEnd && buf[i] !== 32 && buf[i] !== 9) i += 1;
       const z = parseFloatFast(buf, s, i);
 
-      if (isZUp) posList.push3(x, y, z);
-      else posList.push3(x, -z, y);
+      posList.push3(x, y, z);
       return;
     }
 
@@ -342,8 +358,25 @@ export async function readObj(objPath: string, up: 'z' | 'y'): Promise<MeshData>
       corners: g.corners.finish(),
     });
   }
+  const positions = posList.finish();
+  let resolvedUp: 'z' | 'y';
+  if (up === 'auto') {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let i = 0; i < positions.length; i += 3) {
+      const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    }
+    resolvedUp = inferUpAxisFromBounds(maxX - minX, maxY - minY, maxZ - minZ, 'z');
+  } else {
+    resolvedUp = up;
+  }
+  if (resolvedUp === 'y') rotateYUpToZUpInPlace(positions);
+
   return {
-    positions: posList.finish(),
+    positions,
     uvs: uvList.finish(),
     groups: outGroups,
   };
