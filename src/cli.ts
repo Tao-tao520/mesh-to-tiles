@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import { run } from './pipeline.js';
 import { convertOsgb } from './osgb.js';
+import type { MeshCompression } from './texture.js';
 
 function parseArgs(argv: string[]): Record<string, string | boolean> {
   const out: Record<string, string | boolean> = {};
@@ -39,7 +40,9 @@ OSGB reads the origin from metadata.xml. --up applies to every output. The other
 Options:
   --up y|z            Output glTF up axis (default y, the Cesium orientation)
   --input-up auto|y|z Input mesh up axis for OBJ/glTF (default auto: glTF=y, OBJ=z)
-  --simplify          Enable watertight coarser-level LOD mesh simplification
+  --simplify          Enable watertight coarser-level LOD mesh simplification (default on)
+  --no-simplify       Disable coarser-level LOD mesh simplification
+  --compression <meshopt|draco|none> Geometry compression (default meshopt)
   --leaf-size <m>     Target finest cell size (default 40)
   --leaf-error <m>    geometricError of the finest level (default 1)
   --max-levels <n>    Level cap (default 6)
@@ -49,12 +52,13 @@ Options:
   --texture-format <jpeg|webp|ktx2>  Atlas format (default jpeg)
   --texture-quality <1-100>          JPEG/WebP quality (default 75)
   --fine-texture-quality <0-100>     Finest level JPEG/WebP quality, 0 uses --texture-quality
-  --max-texture-size <px>            Atlas edge cap, 0 disables (default 4096)
-  --ktx2-quality <n>                 ETC1S 1-255 or UASTC 0-4 (default 128)
+  --max-texture-size <px>            Atlas edge cap, 0 disables (default 2048)
+  --ktx2-quality <n>                 ETC1S 1-255 or UASTC 0-4 (default 128 for ETC1S, 1 for UASTC)
   --ktx2-uastc                       KTX2 UASTC instead of ETC1S
-  --ktx2-threads <n>                 Textures encoded at once, 0 auto up to 16
+  --ktx2-threads <n>                 Worker threads, 0 auto (uses all CPU cores)
   --ktx2-zstd-level <0-22>           UASTC Zstandard on when > 0 (default 0)
-  --ktx-level <0-6>                  ETC1S effort (default 2)
+  --ktx-level <0-6>                  ETC1S effort (default 0)
+  --ktx-path <file>                  Path to native Khronos ktx CLI (auto-detected if omitted)
   --no-ktx2                          Force JPEG
   --help
 `;
@@ -76,15 +80,20 @@ if (inputUp !== 'auto' && inputUp !== 'z' && inputUp !== 'y') {
   process.exit(1);
 }
 
-const ktxLevel = numberArg(args['ktx-level'], 2);
+const compressionArg = args.compression === undefined ? 'meshopt' : String(args.compression).toLowerCase();
+if (compressionArg !== 'meshopt' && compressionArg !== 'draco' && compressionArg !== 'none') {
+  console.error('--compression must be meshopt, draco, or none');
+  process.exit(1);
+}
+const compression = compressionArg as MeshCompression;
+
+const ktxLevel = numberArg(args['ktx-level'], 0);
 if (!Number.isInteger(ktxLevel) || ktxLevel < 0 || ktxLevel > 6) {
   console.error('--ktx-level must be an integer from 0 to 6');
   process.exit(1);
 }
-if (args['ktx-path']) {
-  console.error('--ktx-path is not used. KTX2 is encoded by the bundled Basis encoder.');
-  process.exit(1);
-}
+const ktxPath = typeof args['ktx-path'] === 'string' ? args['ktx-path'] : undefined;
+
 const formatArg = args['texture-format'] === undefined ? 'jpeg' : String(args['texture-format']).toLowerCase();
 const format = formatArg === 'ktx2' ? 'ktx2' : formatArg === 'webp' ? 'webp' : formatArg === 'jpeg' ? 'jpeg' : '';
 if (!format || (args['no-ktx2'] === true && format === 'ktx2')) {
@@ -93,9 +102,9 @@ if (!format || (args['no-ktx2'] === true && format === 'ktx2')) {
 }
 const quality = numberArg(args['texture-quality'], 75);
 const fineQuality = numberArg(args['fine-texture-quality'], 0);
-const maxSize = numberArg(args['max-texture-size'], 4096);
+const maxSize = numberArg(args['max-texture-size'], 2048);
 const uastc = args['ktx2-uastc'] === true;
-const ktx2Quality = numberArg(args['ktx2-quality'], 128);
+const ktx2Quality = numberArg(args['ktx2-quality'], uastc ? 1 : 128);
 const threads = numberArg(args['ktx2-threads'], 0);
 const zstdLevel = numberArg(args['ktx2-zstd-level'], 0);
 if (quality < 1 || quality > 100 || fineQuality < 0 || fineQuality > 100) {
@@ -132,7 +141,11 @@ const texture = {
   threads,
   zstdLevel,
   ktxLevel,
+  ktxPath,
+  compression,
 };
+
+const simplify = args['no-simplify'] === true ? false : true;
 
 if (fs.existsSync(String(args.input)) && fs.statSync(String(args.input)).isDirectory()) {
   convertOsgb(String(args.input), String(args.output), up as 'y' | 'z', texture).catch((err: unknown) => {
@@ -144,7 +157,7 @@ if (fs.existsSync(String(args.input)) && fs.statSync(String(args.input)).isDirec
   output: String(args.output),
   up: up as 'y' | 'z',
   inputUp: inputUp as 'auto' | 'y' | 'z',
-  simplify: args.simplify === true,
+  simplify,
   leafSize: numberArg(args['leaf-size'], 40),
   leafError: numberArg(args['leaf-error'], 1),
   maxLevels: numberArg(args['max-levels'], 6),

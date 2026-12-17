@@ -19,6 +19,7 @@ export interface OsgbMesh {
   uvs: Float32Array;
   indices: Uint32Array;
   image: OsgbImage | null;
+  weight?: number;
 }
 
 export interface OsgbFile {
@@ -35,7 +36,7 @@ export class OsgbReader {
   private readonly images = new Map<number, OsgbImage | null>();
   private readonly brackets: number[] = [];
 
-  constructor(private readonly data: Buffer) {}
+  constructor(private readonly data: Buffer, private readonly metadataOnly = false) {}
 
   parse(): OsgbFile {
     const low = this.data.readUInt32LE(0);
@@ -82,6 +83,14 @@ export class OsgbReader {
   }
 
   private fields(className: string): unknown {
+    if (this.metadataOnly && (
+      className === 'osg::StateSet'
+      || className === 'osg::Material'
+      || className === 'osg::Texture2D'
+      || className === 'osg::DefaultUserDataContainer'
+    )) {
+      return null;
+    }
     if (className === 'osg::Group') return this.group();
     if (className === 'osg::PagedLOD') return this.pagedLod();
     if (className === 'osg::Geode') return this.geode();
@@ -124,7 +133,7 @@ export class OsgbReader {
       for (let i = 0; i < count; i += 1) children.push(this.object());
       this.endBracket();
     }
-    return mergeFile(children, image);
+    return mergeFile(children, image, this.metadataOnly);
   }
 
   private geode(): OsgbFile {
@@ -143,7 +152,7 @@ export class OsgbReader {
     if (stateImage) {
       for (const mesh of meshes) if (!mesh.image) mesh.image = stateImage;
     }
-    return { meshes, files: [], children: [], radius: radiusOf(meshes) };
+    return { meshes, files: [], children: [], radius: this.metadataOnly ? 0 : radiusOf(meshes) };
   }
 
   private pagedLod(): OsgbFile {
@@ -195,7 +204,7 @@ export class OsgbReader {
         this.endBracket();
       }
     }
-    const file = mergeFile(children, stateImage);
+    const file = mergeFile(children, stateImage, this.metadataOnly);
     file.files.push(...files);
     if (!pixel && ranges.length) file.radius = Math.max(file.radius, ...ranges.map((range) => range.max));
     else if (radius > 0) file.radius = Math.max(file.radius, radius);
@@ -212,6 +221,12 @@ export class OsgbReader {
       if (primitive) primitives.push(primitive);
     }
     const vertexArray = this.bool() ? (this.object() as Float32Array | null) : null;
+    if (this.metadataOnly) {
+      let weight = 0;
+      for (const primitive of primitives) weight += primitive.indices.length;
+      if (!vertexArray || vertexArray.length < 3 || weight === 0) return [];
+      return [{ positions: vertexArray, uvs: new Float32Array(0), indices: new Uint32Array(0), image: null, weight }];
+    }
     if (this.bool()) this.object();
     if (this.bool()) this.object();
     if (this.bool()) this.object();
@@ -575,7 +590,7 @@ function triangleIndices(mode: number, indices: number[]): number[] {
   return out;
 }
 
-function mergeFile(children: unknown[], image: OsgbImage | null): OsgbFile {
+function mergeFile(children: unknown[], image: OsgbImage | null, skipRadius = false): OsgbFile {
   const file: OsgbFile = { meshes: [], files: [], children: [], radius: 0 };
   for (const child of children) {
     if (!child || typeof child !== 'object') continue;
@@ -587,7 +602,7 @@ function mergeFile(children: unknown[], image: OsgbImage | null): OsgbFile {
     file.children.push(...node.children);
     file.radius = Math.max(file.radius, node.radius);
   }
-  file.radius = Math.max(file.radius, radiusOf(file.meshes));
+  if (!skipRadius) file.radius = Math.max(file.radius, radiusOf(file.meshes));
   return file;
 }
 

@@ -44,6 +44,7 @@ function bundle(entry, outfile) {
     `--outfile=${outfile}`,
     '--external:sharp',
     '--external:draco3dgltf',
+    '--external:meshoptimizer',
     '--external:@loaders.gl/textures',
   ], { stdio: 'inherit' });
   if (result.status !== 0) process.exit(result.status ?? 1);
@@ -63,9 +64,13 @@ function installPacked(name, version) {
 }
 
 bundle(path.join(root, 'src', 'cli.ts'), path.join(outDir, 'mesh-to-tiles.js'));
-bundle(path.join(root, 'src', 'ktx2-worker.ts'), path.join(outDir, 'ktx2-worker.js'));
 bundle(path.join(root, 'src', 'tile-worker.ts'), path.join(outDir, 'tile-worker.js'));
 bundle(path.join(root, 'src', 'osgb-worker.ts'), path.join(outDir, 'osgb-worker.js'));
+
+const binSrc = path.join(root, 'bin', `${targetOs}-${targetCpu}`);
+if (fs.existsSync(binSrc)) {
+  fs.cpSync(binSrc, path.join(outDir, 'bin', `${targetOs}-${targetCpu}`), { recursive: true });
+}
 
 const runtimePackage = {
   name: 'mesh-to-tiles-runtime',
@@ -74,6 +79,7 @@ const runtimePackage = {
   dependencies: {
     '@loaders.gl/textures': packageVersion('@loaders.gl/textures'),
     draco3dgltf: packageVersion('draco3dgltf'),
+    meshoptimizer: packageVersion('meshoptimizer'),
     sharp: packageVersion('sharp'),
   },
 };

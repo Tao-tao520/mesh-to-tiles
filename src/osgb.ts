@@ -5,6 +5,7 @@ import { Worker } from 'node:worker_threads';
 import { lonLatHeightToEcef } from './enu.js';
 import { OsgbReader, type OsgbFile, type OsgbMesh } from './osgb-parser.js';
 import { encodeSubtree, tilesetDocument } from './tileset.js';
+import { detectKtxBinary } from './basis-encode.js';
 import { limitTextureSize, type TextureSettings } from './texture.js';
 import type { Bounds } from './types.js';
 
@@ -165,29 +166,83 @@ function rootOsgbNames(dataDir: string): string[] {
   return files;
 }
 
-function collect(file: OsgbFile, osgbPath: string, scene: Bounds): PageNode {
-  let hasMesh = false;
-  let weight = 0;
-  let cx = 0;
-  let cy = 0;
-  let cz = 0;
-  if (file.meshes.length) {
-    hasMesh = true;
-    const bounds = boundsOfMeshes(file.meshes);
-    addPoint(scene, bounds.minX, bounds.minY, bounds.minZ);
-    addPoint(scene, bounds.maxX, bounds.maxY, bounds.maxZ);
-    cx = (bounds.minX + bounds.maxX) / 2;
-    cy = (bounds.minY + bounds.maxY) / 2;
-    cz = (bounds.minZ + bounds.maxZ) / 2;
-    for (const m of file.meshes) weight += m.indices.length;
+async function collectTree(rootPaths: string[], scene: Bounds, concurrency: number): Promise<PageNode[]> {
+  const nodes = new Map<string, PageNode>();
+  const queue: string[] = [...rootPaths];
+  const queued = new Set<string>(rootPaths);
+
+  let active = 0;
+  let head = 0;
+  await new Promise<void>((resolve, reject) => {
+    let failed = false;
+    const next = () => {
+      if (failed) return;
+      while (active < concurrency && head < queue.length) {
+        const osgbPath = queue[head];
+        head += 1;
+        active += 1;
+        void fs.promises.readFile(osgbPath).then((buf) => {
+          const file = new OsgbReader(buf, true).parse();
+          let hasMesh = false;
+          let weight = 0;
+          let cx = 0;
+          let cy = 0;
+          let cz = 0;
+          if (file.meshes.length) {
+            hasMesh = true;
+            const bounds = boundsOfMeshes(file.meshes);
+            addPoint(scene, bounds.minX, bounds.minY, bounds.minZ);
+            addPoint(scene, bounds.maxX, bounds.maxY, bounds.maxZ);
+            cx = (bounds.minX + bounds.maxX) / 2;
+            cy = (bounds.minY + bounds.maxY) / 2;
+            cz = (bounds.minZ + bounds.maxZ) / 2;
+            for (const m of file.meshes) weight += m.weight ?? m.indices.length;
+          }
+          const childPaths: string[] = [];
+          const dir = path.dirname(osgbPath);
+          for (const link of file.files) {
+            const childPath = path.resolve(dir, link.name);
+            if (fs.existsSync(childPath)) {
+              childPaths.push(childPath);
+              if (!queued.has(childPath)) {
+                queued.add(childPath);
+                queue.push(childPath);
+              }
+            }
+          }
+          nodes.set(osgbPath, {
+            osgbPath: hasMesh ? osgbPath : null,
+            weight,
+            cx,
+            cy,
+            cz,
+            children: childPaths as unknown as PageNode[],
+          });
+          active -= 1;
+          if (active === 0 && head >= queue.length) resolve();
+          else next();
+        }).catch((err) => {
+          failed = true;
+          reject(err);
+        });
+      }
+      if (active === 0 && head >= queue.length) resolve();
+    };
+    next();
+  });
+
+  // Resolve child path strings into PageNode references.
+  for (const node of nodes.values()) {
+    const childPaths = node.children as unknown as string[];
+    const resolved: PageNode[] = [];
+    for (const p of childPaths) {
+      const child = nodes.get(p);
+      if (child) resolved.push(child);
+    }
+    node.children = resolved;
   }
-  const children: PageNode[] = [];
-  for (const link of file.files) {
-    const next = path.resolve(path.dirname(osgbPath), link.name);
-    if (!fs.existsSync(next)) continue;
-    children.push(collect(new OsgbReader(fs.readFileSync(next)).parse(), next, scene));
-  }
-  return { osgbPath: hasMesh ? osgbPath : null, weight, cx, cy, cz, children };
+
+  return rootPaths.map((p) => nodes.get(p)).filter((n): n is PageNode => n !== undefined);
 }
 
 function cellBox(level: number, x: number, y: number, scene: Bounds): Bounds {
@@ -289,6 +344,7 @@ interface WorkerPool {
     texture: TextureSettings;
     level: number;
     maxLevel: number;
+    texCacheDir?: string;
   }): Promise<number>;
   close(): Promise<unknown>;
 }
@@ -382,11 +438,8 @@ export async function convertOsgb(inputDir: string, outputDir: string, outputUp:
   fs.mkdirSync(outputDir, { recursive: true });
 
   const bounds = emptyBounds();
-  const pages: PageNode[] = [];
-  for (const name of roots) {
-    const osgbPath = path.join(located.dataDir, name);
-    pages.push(collect(new OsgbReader(fs.readFileSync(osgbPath)).parse(), osgbPath, bounds));
-  }
+  const rootPaths = roots.map((name) => path.join(located.dataDir, name));
+  const pages = await collectTree(rootPaths, bounds, Math.min(32, os.availableParallelism() * 2));
   const pad = 0.01;
   bounds.minX -= pad;
   bounds.minY -= pad;
@@ -419,16 +472,25 @@ export async function convertOsgb(inputDir: string, outputDir: string, outputUp:
   console.log(`Quadtree levels=${levels} finestCell=${finestCell.toFixed(1)}m rootError=${rootError.toFixed(1)}`);
   console.log(`Occupied tiles: ${content.size}`);
 
-  const parallel = Math.max(1, texture.threads > 0 ? texture.threads : Math.min(16, os.availableParallelism()));
+  const totalCores = os.availableParallelism();
+  const parallel = Math.max(1, texture.threads > 0 ? texture.threads : totalCores);
   // Longest Processing Time (LPT) scheduling: process heaviest tiles first to eliminate tail idle time.
   const jobs = [...groups.entries()].sort((a, b) => b[1].weight - a[1].weight);
-  const pool = createOsgbWorkerPool(Math.min(parallel, Math.max(1, jobs.length)));
+  const workerCount = Math.min(parallel, Math.max(1, jobs.length));
+  const ktxBin = texture.format === 'ktx2' ? detectKtxBinary(texture.ktxPath) : null;
+  if (texture.format === 'ktx2') {
+    console.log(`KTX2 encoder: ${ktxBin ? `native ktx (${ktxBin})` : 'WASM fallback'}`);
+  }
+  console.log(`Mesh compression: ${texture.compression ?? 'meshopt'}`);
+  const ktxThreadsPerJob = ktxBin ? Math.max(1, Math.floor(totalCores / workerCount)) : 1;
+  const textureForWorkers: TextureSettings = { ...texture, ktxThreadsPerJob };
+  const texCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-to-tiles-texcache-'));
+  const pool = createOsgbWorkerPool(workerCount);
   let written = 0;
 
   try {
-    console.log(`Writing ${jobs.length} tiles across ${Math.min(parallel, Math.max(1, jobs.length))} workers`);
+    console.log(`Writing ${jobs.length} tiles across ${workerCount} workers (scan ${formatElapsed(started)})`);
     let cursor = 0;
-    const workerCount = Math.min(parallel, jobs.length);
     await Promise.all(Array.from({ length: workerCount }, async () => {
       while (cursor < jobs.length) {
         const index = cursor;
@@ -442,18 +504,22 @@ export async function convertOsgb(inputDir: string, outputDir: string, outputUp:
           dest,
           texLimit: texLimit(level, maxLevel, texture),
           outputUp,
-          texture,
+          texture: textureForWorkers,
           level,
           maxLevel,
+          texCacheDir,
         });
         if (byteLength > 0) {
           written += 1;
-          console.log(`  ${written}/${jobs.length}  ${key}  ${(byteLength / 1024).toFixed(0)} KB  ${formatElapsed(started)}`);
+          if (written === 1 || written % 10 === 0 || written === jobs.length) {
+            console.log(`  ${written}/${jobs.length}  ${key}  ${(byteLength / 1024).toFixed(0)} KB  ${formatElapsed(started)}`);
+          }
         }
       }
     }));
   } finally {
     await pool.close();
+    fs.rmSync(texCacheDir, { recursive: true, force: true });
   }
 
   const subtree = encodeSubtree(maxLevel, available, content, 'QUADTREE');

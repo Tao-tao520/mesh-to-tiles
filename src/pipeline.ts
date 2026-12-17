@@ -3,15 +3,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { NodeIO } from '@gltf-transform/core';
-import { KHRDracoMeshCompression, KHRMaterialsUnlit, KHRTextureBasisu } from '@gltf-transform/extensions';
+import { EXTMeshoptCompression, KHRDracoMeshCompression, KHRMaterialsUnlit, KHRMeshQuantization, KHRTextureBasisu } from '@gltf-transform/extensions';
 import draco3d from 'draco3dgltf';
+import { MeshoptDecoder } from 'meshoptimizer';
 import { readObj } from './mesh/read-obj.js';
 import { readGlb } from './mesh/read-glb.js';
 import { boundsOf, binTriangles } from './partition.js';
-import { repackIslands, type RawImageCache } from './atlas.js';
+import { decodeImageToShared, type SharedRawImage } from './atlas.js';
+import { detectKtxBinary } from './basis-encode.js';
 import type { TextureSettings } from './texture.js';
 import { encodeSubtree, tilesetDocument } from './tileset.js';
-import type { BakedMesh, TileGroups } from './types.js';
+import type { ImageSource, MeshData, TileGroups } from './types.js';
+import type { SharedGroupData, TileWorkerInitData } from './tile-worker.js';
 
 export interface PipelineOptions {
   input: string;
@@ -30,8 +33,9 @@ export interface PipelineOptions {
 
 interface TileWorkerPool {
   submit(
-    baked: BakedMesh,
+    groups: TileGroups,
     meta: {
+      texSize: number;
       dest: string;
       outputUp: 'y' | 'z';
       texture: TextureSettings;
@@ -43,7 +47,13 @@ interface TileWorkerPool {
   close(): Promise<unknown>;
 }
 
-function createTileWorkerPool(size: number): TileWorkerPool {
+function toSharedBuffer(arr: Float32Array | Uint32Array): SharedArrayBuffer {
+  const sab = new SharedArrayBuffer(arr.byteLength);
+  new Uint8Array(sab).set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength));
+  return sab;
+}
+
+function createTileWorkerPool(size: number, initData: TileWorkerInitData): TileWorkerPool {
   interface BusyWorker extends Worker {
     busy: boolean;
     activeId: number | null;
@@ -65,7 +75,7 @@ function createTileWorkerPool(size: number): TileWorkerPool {
   };
 
   const spawn = (): BusyWorker => {
-    const worker = new Worker(new URL('./tile-worker.js', import.meta.url)) as BusyWorker;
+    const worker = new Worker(new URL('./tile-worker.js', import.meta.url), { workerData: initData }) as BusyWorker;
     worker.busy = false;
     worker.activeId = null;
     worker.dead = false;
@@ -103,28 +113,27 @@ function createTileWorkerPool(size: number): TileWorkerPool {
   for (let i = 0; i < size; i += 1) workers.push(spawn());
 
   return {
-    submit(baked, meta) {
+    submit(groups, meta) {
       const id = nextId;
       nextId += 1;
-      const posBuf = baked.positions.buffer as ArrayBuffer;
-      const uvBuf = baked.uvs.buffer as ArrayBuffer;
-      const idxBuf = baked.indices.buffer as ArrayBuffer;
-      const pixBuf = baked.pixels.buffer as ArrayBuffer;
+      const groupIndices: number[] = [];
+      const groupTriIds: ArrayBuffer[] = [];
+      for (const [gIdx, triIds] of groups) {
+        groupIndices.push(gIdx);
+        const arr = Uint32Array.from(triIds);
+        groupTriIds.push(arr.buffer as ArrayBuffer);
+      }
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
         queue.push({
           id,
           payload: {
             id,
-            positions: posBuf,
-            uvs: uvBuf,
-            indices: idxBuf,
-            pixels: pixBuf,
-            width: baked.width,
-            height: baked.height,
+            groupIndices,
+            groupTriIds,
             ...meta,
           },
-          transfer: [posBuf, uvBuf, idxBuf, pixBuf],
+          transfer: groupTriIds,
         });
         for (const worker of workers) dispatch(worker);
       });
@@ -152,6 +161,58 @@ function tileTriCount(groups: TileGroups): number {
   return count;
 }
 
+async function prepareSharedData(
+  mesh: MeshData,
+  maxTexSize: number,
+  vZero: 'top' | 'bottom',
+  concurrency: number,
+): Promise<TileWorkerInitData> {
+  // Deduplicate source images across groups and decode them in parallel into SharedArrayBuffers.
+  const uniqueSources: ImageSource[] = [];
+  const sourceIndexByKey = new Map<string, number>();
+  const groupImageIndices: number[] = new Array(mesh.groups.length);
+
+  for (let i = 0; i < mesh.groups.length; i += 1) {
+    const src = mesh.groups[i].image;
+    let idx = sourceIndexByKey.get(src.key);
+    if (idx === undefined) {
+      idx = uniqueSources.length;
+      sourceIndexByKey.set(src.key, idx);
+      uniqueSources.push(src);
+    }
+    groupImageIndices[i] = idx;
+  }
+
+  // Keep full resolution when output can reach 4096+, otherwise cap source decode at 4096 to save RAM.
+  const decodeCap = maxTexSize > 0 && maxTexSize <= 2048 ? 4096 : 0;
+  const images: SharedRawImage[] = new Array(uniqueSources.length);
+  let imgCursor = 0;
+  const decodeWorkers = Math.min(Math.max(1, concurrency), uniqueSources.length);
+  await Promise.all(Array.from({ length: decodeWorkers }, async () => {
+    while (imgCursor < uniqueSources.length) {
+      const idx = imgCursor;
+      imgCursor += 1;
+      images[idx] = await decodeImageToShared(uniqueSources[idx], decodeCap);
+    }
+  }));
+
+  const sharedGroups: SharedGroupData[] = mesh.groups.map((g, idx) => ({
+    name: g.name,
+    corners: toSharedBuffer(g.corners),
+    positions: g.positions ? toSharedBuffer(g.positions) : undefined,
+    uvs: g.uvs ? toSharedBuffer(g.uvs) : undefined,
+    imageIndex: groupImageIndices[idx],
+  }));
+
+  return {
+    positions: mesh.positions ? toSharedBuffer(mesh.positions) : null,
+    uvs: mesh.uvs ? toSharedBuffer(mesh.uvs) : null,
+    groups: sharedGroups,
+    images,
+    vZero,
+  };
+}
+
 export async function run(options: PipelineOptions): Promise<void> {
   const started = Date.now();
   const inputPath = path.resolve(options.input);
@@ -161,7 +222,7 @@ export async function run(options: PipelineOptions): Promise<void> {
   if (outputUp !== 'z' && outputUp !== 'y') throw new Error('--up must be z or y');
   const inputUpMode = options.inputUp ?? 'auto';
   const inputUp: 'z' | 'y' = inputUpMode === 'auto' ? (ext === '.obj' ? 'z' : 'y') : inputUpMode;
-  const simplify = options.simplify === true;
+  const simplify = options.simplify !== false;
   const hasGeoref = options.longitude !== undefined || options.latitude !== undefined;
   if (hasGeoref && (options.longitude === undefined || options.latitude === undefined)) {
     throw new Error('Pass both --longitude and --latitude, or neither. Height is not inferred.');
@@ -169,15 +230,22 @@ export async function run(options: PipelineOptions): Promise<void> {
 
   guardOutputDir(outputDir, inputPath);
 
-  const io = new NodeIO()
-    .registerExtensions([KHRDracoMeshCompression, KHRMaterialsUnlit, KHRTextureBasisu])
-    .registerDependencies({
-      'draco3d.decoder': await draco3d.createDecoderModule(),
-    });
-
   console.log(`Reading ${inputPath} (input up=${inputUp}, output up=${outputUp})`);
-  const mesh = ext === '.obj' ? await readObj(inputPath, inputUp) : await readGlb(inputPath, io, inputUp);
+  let mesh: MeshData;
+  if (ext === '.obj') {
+    mesh = await readObj(inputPath, inputUp);
+  } else {
+    await MeshoptDecoder.ready;
+    const io = new NodeIO()
+      .registerExtensions([KHRDracoMeshCompression, EXTMeshoptCompression, KHRMeshQuantization, KHRMaterialsUnlit, KHRTextureBasisu])
+      .registerDependencies({
+        'draco3d.decoder': await draco3d.createDecoderModule(),
+        'meshopt.decoder': MeshoptDecoder,
+      });
+    mesh = await readGlb(inputPath, io, inputUp);
+  }
   if (!mesh.groups.length) throw new Error('No textured triangles were read.');
+  console.log(`Loaded mesh in ${formatElapsed(started)} (${mesh.groups.length} material groups)`);
 
   const bounds = boundsOf(mesh);
   const sizeX = bounds.maxX - bounds.minX;
@@ -192,21 +260,36 @@ export async function run(options: PipelineOptions): Promise<void> {
   );
   console.log(`Octree levels=${levels} finestCell=${(Math.max(sizeX, sizeY, sizeZ) / 2 ** maxLevel).toFixed(1)}m rootError=${rootError}`);
 
-  const imageCache: RawImageCache = new Map();
   const tiles = binTriangles(mesh, bounds, maxLevel);
   console.log(`Occupied tiles: ${tiles.size}`);
 
   fs.rmSync(outputDir, { recursive: true, force: true });
   fs.mkdirSync(outputDir, { recursive: true });
 
-  const available = new Set<string>();
-  let written = 0;
-  const parallel = Math.max(1, options.texture.threads > 0 ? options.texture.threads : Math.min(16, os.availableParallelism()));
+  const totalCores = os.availableParallelism();
+  const parallel = Math.max(1, options.texture.threads > 0 ? options.texture.threads : totalCores);
+  const vZero = ext === '.obj' ? 'bottom' : 'top';
+
+  const ktxBin = options.texture.format === 'ktx2' ? detectKtxBinary(options.texture.ktxPath) : null;
+  if (options.texture.format === 'ktx2') {
+    console.log(`KTX2 encoder: ${ktxBin ? `native ktx (${ktxBin})` : 'WASM fallback'}`);
+  }
+  console.log(`Mesh compression: ${options.texture.compression ?? 'meshopt'}, simplify coarser LODs: ${simplify}`);
+
   // Longest Processing Time (LPT) scheduling: heaviest tiles first to avoid tail stalls.
   const tileJobs = [...tiles.entries()].sort((a, b) => tileTriCount(b[1]) - tileTriCount(a[1]));
   const workerCount = Math.min(parallel, Math.max(1, tileJobs.length));
-  const pool = createTileWorkerPool(workerCount);
-  const vZero = ext === '.obj' ? 'bottom' : 'top';
+  // Split native ktx internal threads across concurrent workers without oversubscribing cores.
+  const ktxThreadsPerJob = ktxBin ? Math.max(1, Math.floor(totalCores / workerCount)) : 1;
+  const textureForWorkers: TextureSettings = { ...options.texture, ktxThreadsPerJob };
+
+  console.log(`Decoding source textures into SharedArrayBuffer...`);
+  const initData = await prepareSharedData(mesh, options.texture.maxSize, vZero, Math.min(8, totalCores));
+  console.log(`Decoded ${initData.images.length} unique textures in ${formatElapsed(started)}`);
+
+  const available = new Set<string>();
+  let written = 0;
+  const pool = createTileWorkerPool(workerCount, initData);
 
   try {
     console.log(`Writing ${tileJobs.length} tiles across ${workerCount} workers`);
@@ -217,27 +300,29 @@ export async function run(options: PipelineOptions): Promise<void> {
         cursor += 1;
         const [key, groups] = tileJobs[idx];
         const [level, x, y, z] = key.split('/').map(Number);
+        const baseTexSize = Math.max(128, 2048 / 2 ** Math.max(0, maxLevel - level));
         const texSize = options.texture.maxSize > 0
-          ? Math.min(options.texture.maxSize, Math.max(128, 4096 / 2 ** (maxLevel - level)))
-          : Math.max(128, 4096 / 2 ** (maxLevel - level));
-        const baked = await repackIslands(mesh, groups, texSize, imageCache, texSize >= 4096, vZero);
+          ? Math.min(options.texture.maxSize, Math.max(128, (options.texture.maxSize >= 4096 ? 4096 : 2048) / 2 ** (maxLevel - level)))
+          : baseTexSize;
         const dest = path.join(outputDir, 'tiles', String(level), String(x), String(y), `${z}.glb`);
-        // Vertex clustering tolerance scales with level geometricError and tile extent on coarser levels only.
         const tileSpan = Math.max(sizeX, sizeY, sizeZ) / 2 ** level;
         const simplifyCellSize = simplify && level < maxLevel
           ? Math.max(options.leafError * 2 ** (maxLevel - level - 1) * 0.5, tileSpan / 32)
           : 0;
-        const byteLength = await pool.submit(baked, {
+        const byteLength = await pool.submit(groups, {
+          texSize,
           dest,
           outputUp,
-          texture: options.texture,
+          texture: textureForWorkers,
           level,
           maxLevel,
           simplifyCellSize,
         });
         available.add(key);
         written += 1;
-        console.log(`  ${written}/${tiles.size}  ${key}  ${(byteLength / 1024).toFixed(0)} KB  ${formatElapsed(started)}`);
+        if (written === 1 || written % 10 === 0 || written === tiles.size) {
+          console.log(`  ${written}/${tiles.size}  ${key}  ${(byteLength / 1024).toFixed(0)} KB  ${formatElapsed(started)}`);
+        }
       }
     }));
   } finally {

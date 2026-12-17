@@ -1,5 +1,7 @@
 import sharp from 'sharp';
 
+export type MeshCompression = 'meshopt' | 'draco' | 'none';
+
 export interface TextureSettings {
   format: 'jpeg' | 'webp' | 'ktx2';
   quality: number;
@@ -10,6 +12,9 @@ export interface TextureSettings {
   threads: number;
   zstdLevel: number;
   ktxLevel: number;
+  ktxPath?: string;
+  ktxThreadsPerJob?: number;
+  compression?: MeshCompression;
 }
 
 export function rasterQuality(settings: TextureSettings, level: number, maxLevel: number): number {
